@@ -44,6 +44,14 @@ struct Args {
     /// How long (ms) an entry stays highlighted before fading
     #[arg(long, default_value_t = 1500)]
     fade_ms: u64,
+
+    /// Hide the panel background/border so only the key/mouse tiles are
+    /// visible, floating directly over whatever's behind the window
+    /// (your game, desktop, etc). Without this flag, a dark panel with an
+    /// accent border is drawn so you can see and grab the window to
+    /// reposition it.
+    #[arg(long, default_value_t = false)]
+    transparent_bg: bool,
 }
 
 // ---------- Domain types ----------
@@ -252,11 +260,25 @@ fn key_label(key: Key) -> Option<String> {
 
 // ---------- Combo builder ----------
 
+/// What a key-down should do to the on-screen combo log.
+enum ComboAction {
+    /// Push a brand new entry, e.g. a standalone modifier tap or a plain key.
+    Push(String),
+    /// Replace the most recently pushed entry with a new label, e.g. turning
+    /// a standalone "Super" tile into "Super + S" once S is pressed while
+    /// Super is still held.
+    Upgrade(String),
+}
+
 /// Tracks which modifiers are currently held, and turns key-down events
-/// into either a standalone modifier change or a full combo label once a
+/// into either a standalone modifier tap or a full combo once a
 /// non-modifier key is pressed while modifiers are held.
 struct ComboBuilder {
     held_modifiers: Vec<&'static str>,
+    /// True if the most recently logged entry was a bare modifier tap that
+    /// hasn't yet been combined with another key — lets the next key-down
+    /// upgrade it in place instead of adding a second tile.
+    last_was_bare_modifier: bool,
     layout: String,
 }
 
@@ -264,30 +286,61 @@ impl ComboBuilder {
     fn new(layout: String) -> Self {
         Self {
             held_modifiers: Vec::new(),
+            last_was_bare_modifier: false,
             layout,
         }
     }
 
-    /// Returns Some(label) if a key-down should be logged as a combo/keypress.
-    fn on_key_down(&mut self, key: Key) -> Option<String> {
+    fn sorted_mod_labels(&self) -> Vec<String> {
+        let mut mods: Vec<String> = self.held_modifiers.iter().map(|s| s.to_string()).collect();
+        mods.sort_by_key(|m| modifier_sort_rank(m));
+        mods
+    }
+
+    /// Returns the action to take for a key-down, if any.
+    fn on_key_down(&mut self, key: Key) -> Option<ComboAction> {
         if is_modifier(key) {
             let label = modifier_label(key);
-            if !self.held_modifiers.contains(&label) {
+            let already_held = self.held_modifiers.contains(&label);
+            if !already_held {
                 self.held_modifiers.push(label);
             }
-            return None; // modifiers alone aren't logged until paired with a key
-        }
 
-        let raw_label = key_label(key)?;
-        let mapped = apply_layout(&raw_label, &self.layout);
+            if already_held {
+                // Autorepeat-ish re-trigger; nothing new to show.
+                return None;
+            }
 
-        if self.held_modifiers.is_empty() {
-            Some(mapped)
+            let combo_label = self.sorted_mod_labels().join(" + ");
+            if self.last_was_bare_modifier {
+                // e.g. Ctrl was held bare, now Shift joins it: upgrade
+                // "Ctrl" into "Ctrl + Shift" rather than adding a new tile.
+                Some(ComboAction::Upgrade(combo_label))
+            } else {
+                self.last_was_bare_modifier = true;
+                Some(ComboAction::Push(combo_label))
+            }
         } else {
-            let mut mods: Vec<String> = self.held_modifiers.iter().map(|s| s.to_string()).collect();
-            mods.sort_by_key(|m| modifier_sort_rank(m));
-            mods.push(mapped);
-            Some(mods.join(" + "))
+            let raw_label = key_label(key)?;
+            let mapped = apply_layout(&raw_label, &self.layout);
+
+            let action = if self.held_modifiers.is_empty() {
+                ComboAction::Push(mapped)
+            } else {
+                let mut mods = self.sorted_mod_labels();
+                mods.push(mapped);
+                let full = mods.join(" + ");
+                if self.last_was_bare_modifier {
+                    ComboAction::Upgrade(full)
+                } else {
+                    ComboAction::Push(full)
+                }
+            };
+            // A real key was pressed, so any modifier currently shown is
+            // now "locked in" — further keys add new tiles, not upgrades,
+            // until all modifiers are released.
+            self.last_was_bare_modifier = false;
+            Some(action)
         }
     }
 
@@ -295,6 +348,9 @@ impl ComboBuilder {
         if is_modifier(key) {
             let label = modifier_label(key);
             self.held_modifiers.retain(|m| *m != label);
+            if self.held_modifiers.is_empty() {
+                self.last_was_bare_modifier = false;
+            }
         }
     }
 }
@@ -460,19 +516,41 @@ fn drain_into_state(
         while let Ok(event) = rx.recv() {
             match event {
                 RawEvent::KeyDown(key) => {
-                    if let Some(label) = builder.on_key_down(key) {
-                        if ignore_lower.contains(&label.to_lowercase()) {
-                            continue;
-                        }
+                    if let Some(action) = builder.on_key_down(key) {
                         let mut s = state.lock().unwrap();
-                        s.combos.push(ComboEvent {
-                            label,
-                            pressed_at: Instant::now(),
-                        });
-                        let cap = history + 3;
-                        if s.combos.len() > cap {
-                            let excess = s.combos.len() - cap;
-                            s.combos.drain(0..excess);
+                        match action {
+                            ComboAction::Push(label) => {
+                                if ignore_lower.contains(&label.to_lowercase()) {
+                                    continue;
+                                }
+                                s.combos.push(ComboEvent {
+                                    label,
+                                    pressed_at: Instant::now(),
+                                });
+                                let cap = history + 3;
+                                if s.combos.len() > cap {
+                                    let excess = s.combos.len() - cap;
+                                    s.combos.drain(0..excess);
+                                }
+                            }
+                            ComboAction::Upgrade(label) => {
+                                if ignore_lower.contains(&label.to_lowercase()) {
+                                    continue;
+                                }
+                                // Replace the most recent tile in place. Reset
+                                // pressed_at so the upgraded combo gets a
+                                // fresh fade/entrance instead of inheriting
+                                // the bare modifier's already-elapsed timer.
+                                if let Some(last) = s.combos.last_mut() {
+                                    last.label = label;
+                                    last.pressed_at = Instant::now();
+                                } else {
+                                    s.combos.push(ComboEvent {
+                                        label,
+                                        pressed_at: Instant::now(),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -524,22 +602,28 @@ fn spawn_input_pipeline(args: &Args, state: Arc<Mutex<SharedState>>) {
 
 // ---------- UI ----------
 
-// Minimal-flat palette: solid fills, no gradients/glow, sharp-ish corners.
+// Flat streamer-overlay palette: bold solid fills, crisp edges, no
+// glow/blur — reads cleanly over any game footage and survives chroma-key
+// or downscale without turning to mush.
 mod palette {
     use eframe::egui::Color32;
-    pub const BG: Color32 = Color32::from_rgb(24, 24, 27); // near-black panel
-    pub const KEY_FILL: Color32 = Color32::from_rgb(64, 132, 245); // flat blue
-    pub const KEY_FILL_DIM: Color32 = Color32::from_rgb(44, 49, 61);
-    pub const MOUSE_FILL: Color32 = Color32::from_rgb(244, 114, 76); // flat orange
-    pub const MOUSE_FILL_DIM: Color32 = Color32::from_rgb(50, 45, 42);
-    pub const TEXT: Color32 = Color32::from_rgb(245, 245, 247);
-    pub const LABEL: Color32 = Color32::from_rgb(140, 140, 148);
+    pub const BG: Color32 = Color32::from_rgb(18, 18, 21); // near-black panel
+    pub const BORDER: Color32 = Color32::from_rgb(64, 132, 245); // accent edge
+    pub const KEY_FILL: Color32 = Color32::from_rgb(64, 132, 245); // flat blue: letters/numbers
+    pub const MOD_FILL: Color32 = Color32::from_rgb(173, 90, 245); // flat violet: modifiers
+    pub const KEY_FILL_DIM: Color32 = Color32::from_rgb(40, 42, 54);
+    pub const MOUSE_FILL: Color32 = Color32::from_rgb(255, 122, 61); // flat orange: clicks
+    pub const SCROLL_FILL: Color32 = Color32::from_rgb(64, 222, 168); // flat teal: scroll
+    pub const MOUSE_FILL_DIM: Color32 = Color32::from_rgb(52, 44, 40);
+    pub const TEXT: Color32 = Color32::from_rgb(248, 248, 250);
+    pub const LABEL: Color32 = Color32::from_rgb(120, 122, 134);
 }
 
 struct KeyVizApp {
     state: Arc<Mutex<SharedState>>,
     history: usize,
     fade: Duration,
+    transparent_bg: bool,
 }
 
 fn fade_alpha(age: Duration, fade: Duration, min: u8, max: u8) -> u8 {
@@ -549,6 +633,26 @@ fn fade_alpha(age: Duration, fade: Duration, min: u8, max: u8) -> u8 {
         let t = 1.0 - (age.as_secs_f32() / fade.as_secs_f32());
         (min as f32 + (max - min) as f32 * t) as u8
     }
+}
+
+/// True if every token in a combo label (split on " + ") is one of the
+/// modifier names — used to pick the violet "modifier" fill vs the blue
+/// "key" fill.
+fn is_modifier_only_label(label: &str) -> bool {
+    label
+        .split(" + ")
+        .all(|tok| matches!(tok, "Ctrl" | "Shift" | "Alt" | "Super"))
+}
+
+/// Quick ease-out curve for the entrance pop: starts slightly large/eager
+/// and a hair transparent, settles to normal size within ~120ms. Pure
+/// flat-design polish, no glow involved — just motion.
+fn entrance_scale(age: Duration) -> f32 {
+    const POP_MS: f32 = 120.0;
+    let t = (age.as_secs_f32() * 1000.0 / POP_MS).min(1.0);
+    // ease-out-back-ish: overshoot slightly then settle
+    let eased = 1.0 - (1.0 - t).powi(3);
+    0.85 + 0.15 * eased
 }
 
 fn mouse_glyph(kind: MouseKind) -> &'static str {
@@ -561,18 +665,86 @@ fn mouse_glyph(kind: MouseKind) -> &'static str {
     }
 }
 
+/// Draws one flat tile (key or mouse glyph) with fade-out and entrance-pop
+/// animation applied. Shared between the keyboard row and the mouse row so
+/// both stay visually identical as styling evolves.
+fn draw_tile(
+    ui: &mut egui::Ui,
+    label: &str,
+    base_color: egui::Color32,
+    dim_color: egui::Color32,
+    age: Duration,
+    fade: Duration,
+) {
+    let fill = if age >= fade {
+        dim_color
+    } else {
+        let a = fade_alpha(age, fade, 70, 255);
+        egui::Color32::from_rgba_unmultiplied(base_color.r(), base_color.g(), base_color.b(), a)
+    };
+
+    // Entrance pop: freshly-pressed tiles render very slightly
+    // larger/punchier, then settle to their resting size within ~120ms.
+    // Flat fills throughout, no glow.
+    let pop = entrance_scale(age);
+    let font_size = 15.0 * pop;
+    let pad_x = 11.0 * pop;
+    let pad_y = 7.0 * pop;
+
+    egui::Frame::none()
+        .fill(fill)
+        .rounding(3.0)
+        .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(label)
+                    .size(font_size)
+                    .strong()
+                    .color(palette::TEXT),
+            );
+        });
+    ui.add_space(5.0);
+}
+
 impl eframe::App for KeyVizApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(50));
+        // Repaint fast (~60fps) while any tile is still within its
+        // entrance-pop window or actively fading, otherwise fall back to a
+        // slow idle tick. Keeps the animation smooth without burning CPU
+        // 24/7 on a streaming PC when nothing's happening.
+        {
+            let state = self.state.lock().unwrap();
+            let now = Instant::now();
+            let still_animating = state
+                .combos
+                .iter()
+                .any(|c| now.duration_since(c.pressed_at) < self.fade)
+                || state
+                    .mouse
+                    .iter()
+                    .any(|m| now.duration_since(m.at) < self.fade);
+            drop(state);
 
-        let panel_frame = egui::Frame::none()
-            .fill(palette::BG)
-            .rounding(6.0)
-            .inner_margin(egui::Margin::symmetric(16.0, 12.0));
+            let interval = if still_animating { 16 } else { 200 };
+            ctx.request_repaint_after(Duration::from_millis(interval));
+        }
+
+        let panel_frame = if self.transparent_bg {
+            // Fully transparent: no fill, no border, no rounding — only the
+            // tiles themselves will be visible, floating directly over
+            // whatever's behind the window.
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(18.0, 14.0))
+        } else {
+            egui::Frame::none()
+                .fill(palette::BG)
+                .stroke(egui::Stroke::new(1.5, palette::BORDER))
+                .rounding(4.0)
+                .inner_margin(egui::Margin::symmetric(18.0, 14.0))
+        };
 
         egui::CentralPanel::default()
             .frame(panel_frame)
@@ -580,105 +752,87 @@ impl eframe::App for KeyVizApp {
                 let state = self.state.lock().unwrap();
                 let now = Instant::now();
 
-                ui.horizontal(|ui| {
-                    // ---- Keyboard combo log ----
-                    ui.vertical(|ui| {
+                ui.vertical(|ui| {
+                    // ---- Keyboard combo row ----
+                    if !self.transparent_bg {
                         ui.label(
                             egui::RichText::new("KEYBOARD")
                                 .size(10.0)
                                 .color(palette::LABEL)
-                                .strong(),
+                                .strong()
+                                .monospace(),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(7.0);
+                    }
 
-                        ui.horizontal(|ui| {
-                            if state.combos.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("waiting...")
-                                        .size(13.0)
-                                        .color(palette::LABEL),
-                                );
-                            }
-                            for c in state.combos.iter().rev().take(self.history).rev() {
-                                let age = now.duration_since(c.pressed_at);
-                                let fill = if age >= self.fade {
-                                    palette::KEY_FILL_DIM
-                                } else {
-                                    let a = fade_alpha(age, self.fade, 60, 255);
-                                    egui::Color32::from_rgba_unmultiplied(
-                                        palette::KEY_FILL.r(),
-                                        palette::KEY_FILL.g(),
-                                        palette::KEY_FILL.b(),
-                                        a,
-                                    )
-                                };
-
-                                egui::Frame::none()
-                                    .fill(fill)
-                                    .rounding(3.0)
-                                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(&c.label)
-                                                .size(15.0)
-                                                .strong()
-                                                .color(palette::TEXT),
-                                        );
-                                    });
-                                ui.add_space(5.0);
-                            }
-                        });
+                    ui.horizontal(|ui| {
+                        if state.combos.is_empty() && !self.transparent_bg {
+                            ui.label(
+                                egui::RichText::new("ready")
+                                    .size(13.0)
+                                    .color(palette::LABEL)
+                                    .italics(),
+                            );
+                        }
+                        for c in state.combos.iter().rev().take(self.history).rev() {
+                            let age = now.duration_since(c.pressed_at);
+                            let base = if is_modifier_only_label(&c.label) {
+                                palette::MOD_FILL
+                            } else {
+                                palette::KEY_FILL
+                            };
+                            draw_tile(ui, &c.label, base, palette::KEY_FILL_DIM, age, self.fade);
+                        }
                     });
 
-                    ui.add_space(18.0);
-                    ui.separator();
-                    ui.add_space(18.0);
+                    // Fixed gap between the two rows — since each row is now
+                    // its own vertical block, the mouse row's position never
+                    // shifts based on how wide the keyboard row gets.
+                    ui.add_space(14.0);
+                    if !self.transparent_bg {
+                        ui.separator();
+                        ui.add_space(10.0);
+                    }
 
-                    // ---- Mouse panel ----
-                    ui.vertical(|ui| {
+                    // ---- Mouse row ----
+                    if !self.transparent_bg {
                         ui.label(
                             egui::RichText::new("MOUSE")
                                 .size(10.0)
                                 .color(palette::LABEL)
-                                .strong(),
+                                .strong()
+                                .monospace(),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(7.0);
+                    }
 
-                        ui.horizontal(|ui| {
-                            if state.mouse.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("--").size(13.0).color(palette::LABEL),
-                                );
-                            }
-                            for m in state.mouse.iter().rev().take(5).rev() {
-                                let age = now.duration_since(m.at);
-                                let fill = if age >= self.fade {
-                                    palette::MOUSE_FILL_DIM
-                                } else {
-                                    let a = fade_alpha(age, self.fade, 60, 255);
-                                    egui::Color32::from_rgba_unmultiplied(
-                                        palette::MOUSE_FILL.r(),
-                                        palette::MOUSE_FILL.g(),
-                                        palette::MOUSE_FILL.b(),
-                                        a,
-                                    )
-                                };
-
-                                egui::Frame::none()
-                                    .fill(fill)
-                                    .rounding(3.0)
-                                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(mouse_glyph(m.kind))
-                                                .size(15.0)
-                                                .strong()
-                                                .color(palette::TEXT),
-                                        );
-                                    });
-                                ui.add_space(5.0);
-                            }
-                        });
+                    ui.horizontal(|ui| {
+                        if state.mouse.is_empty() && !self.transparent_bg {
+                            ui.label(
+                                egui::RichText::new("ready")
+                                    .size(13.0)
+                                    .color(palette::LABEL)
+                                    .italics(),
+                            );
+                        }
+                        for m in state.mouse.iter().rev().take(5).rev() {
+                            let age = now.duration_since(m.at);
+                            let is_scroll =
+                                matches!(m.kind, MouseKind::ScrollUp | MouseKind::ScrollDown);
+                            let base = if is_scroll {
+                                palette::SCROLL_FILL
+                            } else {
+                                palette::MOUSE_FILL
+                            };
+                            draw_tile(
+                                ui,
+                                mouse_glyph(m.kind),
+                                base,
+                                palette::MOUSE_FILL_DIM,
+                                age,
+                                self.fade,
+                            );
+                        }
                     });
                 });
             });
@@ -699,8 +853,9 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top()
-        .with_inner_size([560.0, 90.0])
-        .with_resizable(false)
+        .with_inner_size([480.0, 170.0])
+        .with_min_inner_size([300.0, 140.0])
+        .with_resizable(true)
         .with_position([40.0, 40.0]);
 
     let native_options = eframe::NativeOptions {
@@ -710,6 +865,7 @@ fn main() -> eframe::Result<()> {
 
     let fade_ms = args.fade_ms;
     let history = args.history;
+    let transparent_bg = args.transparent_bg;
 
     eframe::run_native(
         "keyviz",
@@ -719,6 +875,7 @@ fn main() -> eframe::Result<()> {
                 state,
                 history,
                 fade: Duration::from_millis(fade_ms),
+                transparent_bg,
             }))
         }),
     )
