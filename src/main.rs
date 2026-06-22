@@ -10,12 +10,9 @@
 // Requires the running user to be in the `input` group:
 //   sudo usermod -aG input $USER   (then log out and back in)
 //
-// Usage:
-//   keyviz [--ignore key1,key2,...] [--layout colemak_dh] [--history N]
-//
-// Examples:
-//   keyviz --layout colemak_dh
-//   keyviz --ignore shift,ctrl --history 6
+// Run `keyviz --help` for the full, always-up-to-date flag list — it's
+// generated from the Args struct below by clap, so it can't drift out of
+// sync the way a hand-written comment here would.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
@@ -27,7 +24,23 @@ use eframe::egui;
 use evdev::{Device, InputEventKind, Key, RelativeAxisType};
 
 #[derive(Parser, Debug)]
-#[command(name = "keyviz", about = "Minimal keycast overlay: keyboard + mouse")]
+#[command(
+    name = "keyviz",
+    about = "Minimal keycast overlay for streaming: keyboard combos + mouse clicks/scroll",
+    long_about = "keyviz shows your recent keypresses and mouse clicks/scroll as a small \
+floating overlay, great for screen recordings and streams.\n\n\
+Reads input directly from /dev/input/event* (Linux), so it works under both \
+X11 and Wayland. The running user must be in the 'input' group:\n\
+  sudo usermod -aG input $USER   (then log out and back in)",
+    after_help = "EXAMPLES:\n  \
+keyviz                                   run with defaults\n  \
+keyviz --layout colemak_dh                remap displayed keys for Colemak-DH\n  \
+keyviz --ignore shift,ctrl                don't log these keys/modifiers\n  \
+keyviz --history 8 --fade-ms 2500         keep more entries, fade slower\n  \
+keyviz --transparent-bg                   tiles only, no panel/border/labels\n  \
+keyviz --show mouse                       hide the keyboard row entirely\n  \
+keyviz --show keyboard                    hide the mouse row entirely"
+)]
 struct Args {
     /// Comma-separated list of keys to ignore (e.g. "shift,ctrl,capslock")
     #[arg(long, value_delimiter = ',')]
@@ -52,6 +65,19 @@ struct Args {
     /// reposition it.
     #[arg(long, default_value_t = false)]
     transparent_bg: bool,
+
+    /// Which row(s) to display: "both" (default), "keyboard" only, or
+    /// "mouse" only. Useful if you only care about one input device, or
+    /// want a smaller/narrower overlay.
+    #[arg(long, value_enum, default_value_t = ShowMode::Both)]
+    show: ShowMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ShowMode {
+    Both,
+    Keyboard,
+    Mouse,
 }
 
 // ---------- Domain types ----------
@@ -575,10 +601,22 @@ fn drain_into_state(
 }
 
 fn spawn_input_pipeline(args: &Args, state: Arc<Mutex<SharedState>>) {
-    let (keyboards, mice) = discover_devices();
+    let (mut keyboards, mut mice) = discover_devices();
+
+    // Don't bother opening/reading devices for a row that's hidden anyway —
+    // less permission surface, one fewer thread, and avoids any noise from
+    // a device class the user explicitly said they don't care about.
+    if args.show == ShowMode::Mouse {
+        keyboards.clear();
+    }
+    if args.show == ShowMode::Keyboard {
+        mice.clear();
+    }
 
     if keyboards.is_empty() && mice.is_empty() {
-        eprintln!("keyviz: no readable input devices found under /dev/input.");
+        eprintln!(
+            "keyviz: no readable input devices found under /dev/input (or all hidden by --show)."
+        );
         eprintln!("keyviz: check permissions (you likely need to be in the 'input' group).");
         return;
     }
@@ -624,6 +662,7 @@ struct KeyVizApp {
     history: usize,
     fade: Duration,
     transparent_bg: bool,
+    show: ShowMode,
 }
 
 fn fade_alpha(age: Duration, fade: Duration, min: u8, max: u8) -> u8 {
@@ -714,8 +753,15 @@ impl eframe::App for KeyVizApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Repaint fast (~60fps) while any tile is still within its
         // entrance-pop window or actively fading, otherwise fall back to a
-        // slow idle tick. Keeps the animation smooth without burning CPU
-        // 24/7 on a streaming PC when nothing's happening.
+        // slower idle tick. The idle tick still needs to be fairly frequent:
+        // Hyprland's "Application Not Responding" check pings every 1.5s
+        // and flags the app after just ONE missed ping by default (i.e.
+        // effectively a 1.5s timeout, not 3s+). An idle interval anywhere
+        // close to that is risky — request_repaint_after only schedules
+        // egui's next paint, it doesn't guarantee winit drains the Wayland
+        // event queue (and answers the ping) any faster than that. Staying
+        // well under 1.5s (idling at ~20fps here) gives comfortable margin
+        // without meaningfully increasing CPU use over a slower interval.
         {
             let state = self.state.lock().unwrap();
             let now = Instant::now();
@@ -729,7 +775,7 @@ impl eframe::App for KeyVizApp {
                     .any(|m| now.duration_since(m.at) < self.fade);
             drop(state);
 
-            let interval = if still_animating { 16 } else { 200 };
+            let interval = if still_animating { 16 } else { 50 };
             ctx.request_repaint_after(Duration::from_millis(interval));
         }
 
@@ -753,87 +799,102 @@ impl eframe::App for KeyVizApp {
                 let now = Instant::now();
 
                 ui.vertical(|ui| {
+                    let show_keyboard = self.show != ShowMode::Mouse;
+                    let show_mouse = self.show != ShowMode::Keyboard;
+
                     // ---- Keyboard combo row ----
-                    if !self.transparent_bg {
-                        ui.label(
-                            egui::RichText::new("KEYBOARD")
-                                .size(10.0)
-                                .color(palette::LABEL)
-                                .strong()
-                                .monospace(),
-                        );
-                        ui.add_space(7.0);
+                    if show_keyboard {
+                        if !self.transparent_bg {
+                            ui.label(
+                                egui::RichText::new("KEYBOARD")
+                                    .size(10.0)
+                                    .color(palette::LABEL)
+                                    .strong()
+                                    .monospace(),
+                            );
+                            ui.add_space(7.0);
+                        }
+
+                        ui.horizontal(|ui| {
+                            if state.combos.is_empty() && !self.transparent_bg {
+                                ui.label(
+                                    egui::RichText::new("ready")
+                                        .size(13.0)
+                                        .color(palette::LABEL)
+                                        .italics(),
+                                );
+                            }
+                            for c in state.combos.iter().rev().take(self.history).rev() {
+                                let age = now.duration_since(c.pressed_at);
+                                let base = if is_modifier_only_label(&c.label) {
+                                    palette::MOD_FILL
+                                } else {
+                                    palette::KEY_FILL
+                                };
+                                draw_tile(
+                                    ui,
+                                    &c.label,
+                                    base,
+                                    palette::KEY_FILL_DIM,
+                                    age,
+                                    self.fade,
+                                );
+                            }
+                        });
                     }
 
-                    ui.horizontal(|ui| {
-                        if state.combos.is_empty() && !self.transparent_bg {
-                            ui.label(
-                                egui::RichText::new("ready")
-                                    .size(13.0)
-                                    .color(palette::LABEL)
-                                    .italics(),
-                            );
+                    // Fixed gap + separator between the two rows — only
+                    // drawn when both rows are actually visible.
+                    if show_keyboard && show_mouse {
+                        ui.add_space(14.0);
+                        if !self.transparent_bg {
+                            ui.separator();
+                            ui.add_space(10.0);
                         }
-                        for c in state.combos.iter().rev().take(self.history).rev() {
-                            let age = now.duration_since(c.pressed_at);
-                            let base = if is_modifier_only_label(&c.label) {
-                                palette::MOD_FILL
-                            } else {
-                                palette::KEY_FILL
-                            };
-                            draw_tile(ui, &c.label, base, palette::KEY_FILL_DIM, age, self.fade);
-                        }
-                    });
-
-                    // Fixed gap between the two rows — since each row is now
-                    // its own vertical block, the mouse row's position never
-                    // shifts based on how wide the keyboard row gets.
-                    ui.add_space(14.0);
-                    if !self.transparent_bg {
-                        ui.separator();
-                        ui.add_space(10.0);
                     }
 
                     // ---- Mouse row ----
-                    if !self.transparent_bg {
-                        ui.label(
-                            egui::RichText::new("MOUSE")
-                                .size(10.0)
-                                .color(palette::LABEL)
-                                .strong()
-                                .monospace(),
-                        );
-                        ui.add_space(7.0);
-                    }
-
-                    ui.horizontal(|ui| {
-                        if state.mouse.is_empty() && !self.transparent_bg {
+                    if show_mouse {
+                        if !self.transparent_bg {
                             ui.label(
-                                egui::RichText::new("ready")
-                                    .size(13.0)
+                                egui::RichText::new("MOUSE")
+                                    .size(10.0)
                                     .color(palette::LABEL)
-                                    .italics(),
+                                    .strong()
+                                    .monospace(),
                             );
+                            ui.add_space(7.0);
                         }
-                        for m in state.mouse.iter().rev().take(5).rev() {
-                            let age = now.duration_since(m.at);
-                            let is_scroll =
-                                matches!(m.kind, MouseKind::ScrollUp | MouseKind::ScrollDown);
-                            let base = if is_scroll {
-                                palette::SCROLL_FILL
-                            } else {
-                                palette::MOUSE_FILL
-                            };
-                            draw_tile(
-                                ui,
-                                mouse_glyph(m.kind),
-                                base,
-                                palette::MOUSE_FILL_DIM,
-                                age,
-                                self.fade,
-                            );
-                        }
-                    });
+
+                        ui.horizontal(|ui| {
+                            if state.mouse.is_empty() && !self.transparent_bg {
+                                ui.label(
+                                    egui::RichText::new("ready")
+                                        .size(13.0)
+                                        .color(palette::LABEL)
+                                        .italics(),
+                                );
+                            }
+                            for m in state.mouse.iter().rev().take(5).rev() {
+                                let age = now.duration_since(m.at);
+                                let is_scroll =
+                                    matches!(m.kind, MouseKind::ScrollUp | MouseKind::ScrollDown);
+                                let base = if is_scroll {
+                                    palette::SCROLL_FILL
+                                } else {
+                                    palette::MOUSE_FILL
+                                };
+                                draw_tile(
+                                    ui,
+                                    mouse_glyph(m.kind),
+                                    base,
+                                    palette::MOUSE_FILL_DIM,
+                                    age,
+                                    self.fade,
+                                );
+                            }
+                        });
+                    }
                 });
             });
     }
@@ -866,6 +927,7 @@ fn main() -> eframe::Result<()> {
     let fade_ms = args.fade_ms;
     let history = args.history;
     let transparent_bg = args.transparent_bg;
+    let show = args.show;
 
     eframe::run_native(
         "keyviz",
@@ -876,6 +938,7 @@ fn main() -> eframe::Result<()> {
                 history,
                 fade: Duration::from_millis(fade_ms),
                 transparent_bg,
+                show,
             }))
         }),
     )
