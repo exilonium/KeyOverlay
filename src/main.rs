@@ -35,6 +35,7 @@ X11 and Wayland. The running user must be in the 'input' group:\n\
     after_help = "EXAMPLES:\n  \
 keyviz                                   run with defaults\n  \
 keyviz --layout colemak_dh                remap displayed keys for Colemak-DH\n  \
+keyviz --layout dvorak                    remap displayed keys for Dvorak\n  \
 keyviz --ignore shift,ctrl                don't log these keys/modifiers\n  \
 keyviz --history 8 --fade-ms 2500         keep more entries, fade slower\n  \
 keyviz --transparent-bg                   tiles only, no panel/border/labels\n  \
@@ -46,7 +47,7 @@ struct Args {
     #[arg(long, value_delimiter = ',')]
     ignore: Vec<String>,
 
-    /// Keyboard layout remap to apply for display purposes
+    /// Keyboard layout remap to apply for display purposes (qwerty, colemak_dh, dvorak)
     #[arg(long, default_value = "qwerty")]
     layout: String,
 
@@ -85,7 +86,9 @@ enum ShowMode {
 /// A single rendered entry in the keyboard combo log, e.g. "Ctrl + Shift + S".
 struct ComboEvent {
     label: String,
+    keys: Vec<Key>,
     pressed_at: Instant,
+    released_at: Option<Instant>,
 }
 
 /// What kind of mouse event just happened, for picking an icon/label.
@@ -100,7 +103,8 @@ enum MouseKind {
 
 struct MouseEvent {
     kind: MouseKind,
-    at: Instant,
+    pressed_at: Instant,
+    released_at: Option<Instant>,
 }
 
 struct SharedState {
@@ -111,7 +115,8 @@ struct SharedState {
 enum RawEvent {
     KeyDown(Key),
     KeyUp(Key),
-    MouseButton(MouseKind),
+    MouseButtonDown(MouseKind),
+    MouseButtonUp(MouseKind),
     Scroll(MouseKind),
 }
 
@@ -152,12 +157,61 @@ fn colemak_dh_map() -> HashMap<&'static str, &'static str> {
     ])
 }
 
+fn dvorak_map() -> HashMap<&'static str, &'static str> {
+    HashMap::from([
+        ("Q", "'"),
+        ("W", ","),
+        ("E", "."),
+        ("R", "P"),
+        ("T", "Y"),
+        ("Y", "F"),
+        ("U", "G"),
+        ("I", "C"),
+        ("O", "R"),
+        ("P", "L"),
+        ("[", "/"),
+        ("]", "="),
+        ("A", "A"),
+        ("S", "O"),
+        ("D", "E"),
+        ("F", "U"),
+        ("G", "I"),
+        ("H", "D"),
+        ("J", "H"),
+        ("K", "T"),
+        ("L", "N"),
+        (";", "S"),
+        ("'", "-"),
+        ("Z", ";"),
+        ("X", "Q"),
+        ("C", "J"),
+        ("V", "K"),
+        ("B", "X"),
+        ("N", "B"),
+        ("M", "M"),
+        (",", "W"),
+        (".", "V"),
+        ("/", "Z"),
+        ("-", "["),
+        ("=", "]"),
+    ])
+}
+
 fn apply_layout(label: &str, layout: &str) -> String {
-    if layout == "colemak_dh" {
-        let map = colemak_dh_map();
-        if let Some(mapped) = map.get(label) {
-            return mapped.to_string();
+    match layout {
+        "colemak_dh" => {
+            let map = colemak_dh_map();
+            if let Some(mapped) = map.get(label) {
+                return mapped.to_string();
+            }
         }
+        "dvorak" => {
+            let map = dvorak_map();
+            if let Some(mapped) = map.get(label) {
+                return mapped.to_string();
+            }
+        }
+        _ => {}
     }
     label.to_string()
 }
@@ -279,6 +333,29 @@ fn key_label(key: Key) -> Option<String> {
         Key::KEY_F10 => "F10",
         Key::KEY_F11 => "F11",
         Key::KEY_F12 => "F12",
+        Key::KEY_GRAVE => "`",
+        Key::KEY_INSERT => "Ins",
+        Key::KEY_PAUSE => "Pause",
+        Key::KEY_PRINT => "Print",
+        Key::KEY_NUMLOCK => "NumLock",
+        Key::KEY_SCROLLLOCK => "ScrollLock",
+        Key::KEY_KP0 => "KP0",
+        Key::KEY_KP1 => "KP1",
+        Key::KEY_KP2 => "KP2",
+        Key::KEY_KP3 => "KP3",
+        Key::KEY_KP4 => "KP4",
+        Key::KEY_KP5 => "KP5",
+        Key::KEY_KP6 => "KP6",
+        Key::KEY_KP7 => "KP7",
+        Key::KEY_KP8 => "KP8",
+        Key::KEY_KP9 => "KP9",
+        Key::KEY_KPASTERISK => "KP*",
+        Key::KEY_KPMINUS => "KP-",
+        Key::KEY_KPPLUS => "KP+",
+        Key::KEY_KPDOT => "KP.",
+        Key::KEY_KPENTER => "KPEnter",
+        Key::KEY_KPSLASH => "KP/",
+        Key::KEY_KPEQUAL => "KP=",
         _ => return None,
     };
     Some(s.to_string())
@@ -493,7 +570,7 @@ fn spawn_mouse_readers(devices: Vec<Device>, tx: Sender<RawEvent>) {
                 Ok(events) => {
                     for ev in events {
                         match ev.kind() {
-                            InputEventKind::Key(key) if ev.value() == 1 => {
+                            InputEventKind::Key(key) => {
                                 let kind = match key {
                                     Key::BTN_LEFT => Some(MouseKind::Left),
                                     Key::BTN_RIGHT => Some(MouseKind::Right),
@@ -501,7 +578,11 @@ fn spawn_mouse_readers(devices: Vec<Device>, tx: Sender<RawEvent>) {
                                     _ => None,
                                 };
                                 if let Some(k) = kind {
-                                    let _ = tx.send(RawEvent::MouseButton(k));
+                                    if ev.value() == 1 {
+                                        let _ = tx.send(RawEvent::MouseButtonDown(k));
+                                    } else if ev.value() == 0 {
+                                        let _ = tx.send(RawEvent::MouseButtonUp(k));
+                                    }
                                 }
                             }
                             InputEventKind::RelAxis(RelativeAxisType::REL_WHEEL) => {
@@ -525,6 +606,25 @@ fn spawn_mouse_readers(devices: Vec<Device>, tx: Sender<RawEvent>) {
     }
 }
 
+fn get_combo_keys(label: &str, held_keys: &HashSet<Key>, layout: &str) -> Vec<Key> {
+    let parts: HashSet<&str> = label.split(" + ").collect();
+    let mut keys = Vec::new();
+    for &key in held_keys {
+        if is_modifier(key) {
+            let mod_lbl = modifier_label(key);
+            if parts.contains(mod_lbl) {
+                keys.push(key);
+            }
+        } else if let Some(lbl) = key_label(key) {
+            let mapped = apply_layout(&lbl, layout);
+            if parts.contains(mapped.as_str()) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
 /// Consumes the merged raw event stream, building combos for keyboard
 /// events and pushing mouse events straight through, into shared state
 /// for the UI thread to render.
@@ -538,20 +638,35 @@ fn drain_into_state(
     std::thread::spawn(move || {
         let ignore_lower: HashSet<String> = ignore_keys.iter().map(|s| s.to_lowercase()).collect();
         let mut builder = ComboBuilder::new(layout);
+        let mut last_was_pushed_modifier = false;
+        let mut held_keys = HashSet::new();
 
         while let Ok(event) = rx.recv() {
             match event {
                 RawEvent::KeyDown(key) => {
+                    held_keys.insert(key);
                     if let Some(action) = builder.on_key_down(key) {
                         let mut s = state.lock().unwrap();
-                        match action {
+                        let resolved_action = match action {
+                            ComboAction::Upgrade(label) if !last_was_pushed_modifier => {
+                                ComboAction::Push(label)
+                            }
+                            other => other,
+                        };
+
+                        match resolved_action {
                             ComboAction::Push(label) => {
                                 if ignore_lower.contains(&label.to_lowercase()) {
+                                    last_was_pushed_modifier = false;
                                     continue;
                                 }
+                                last_was_pushed_modifier = is_modifier_only_label(&label);
+                                let combo_keys = get_combo_keys(&label, &held_keys, &builder.layout);
                                 s.combos.push(ComboEvent {
                                     label,
+                                    keys: combo_keys,
                                     pressed_at: Instant::now(),
+                                    released_at: None,
                                 });
                                 let cap = history + 3;
                                 if s.combos.len() > cap {
@@ -561,19 +676,23 @@ fn drain_into_state(
                             }
                             ComboAction::Upgrade(label) => {
                                 if ignore_lower.contains(&label.to_lowercase()) {
+                                    last_was_pushed_modifier = false;
+                                    s.combos.pop();
                                     continue;
                                 }
-                                // Replace the most recent tile in place. Reset
-                                // pressed_at so the upgraded combo gets a
-                                // fresh fade/entrance instead of inheriting
-                                // the bare modifier's already-elapsed timer.
+                                last_was_pushed_modifier = is_modifier_only_label(&label);
+                                let combo_keys = get_combo_keys(&label, &held_keys, &builder.layout);
                                 if let Some(last) = s.combos.last_mut() {
                                     last.label = label;
+                                    last.keys = combo_keys;
                                     last.pressed_at = Instant::now();
+                                    last.released_at = None;
                                 } else {
                                     s.combos.push(ComboEvent {
                                         label,
+                                        keys: combo_keys,
                                         pressed_at: Instant::now(),
+                                        released_at: None,
                                     });
                                 }
                             }
@@ -581,13 +700,44 @@ fn drain_into_state(
                     }
                 }
                 RawEvent::KeyUp(key) => {
+                    held_keys.remove(&key);
                     builder.on_key_up(key);
+
+                    let mut s = state.lock().unwrap();
+                    for combo in &mut s.combos {
+                        if combo.released_at.is_none() {
+                            let still_held = combo.keys.iter().all(|k| held_keys.contains(k));
+                            if !still_held {
+                                combo.released_at = Some(Instant::now());
+                            }
+                        }
+                    }
                 }
-                RawEvent::MouseButton(kind) | RawEvent::Scroll(kind) => {
+                RawEvent::MouseButtonDown(kind) => {
                     let mut s = state.lock().unwrap();
                     s.mouse.push(MouseEvent {
                         kind,
-                        at: Instant::now(),
+                        pressed_at: Instant::now(),
+                        released_at: None,
+                    });
+                    let cap = 8;
+                    if s.mouse.len() > cap {
+                        let excess = s.mouse.len() - cap;
+                        s.mouse.drain(0..excess);
+                    }
+                }
+                RawEvent::MouseButtonUp(kind) => {
+                    let mut s = state.lock().unwrap();
+                    if let Some(m) = s.mouse.iter_mut().rev().find(|m| m.kind == kind && m.released_at.is_none()) {
+                        m.released_at = Some(Instant::now());
+                    }
+                }
+                RawEvent::Scroll(kind) => {
+                    let mut s = state.lock().unwrap();
+                    s.mouse.push(MouseEvent {
+                        kind,
+                        pressed_at: Instant::now(),
+                        released_at: Some(Instant::now()),
                     });
                     let cap = 8;
                     if s.mouse.len() > cap {
@@ -603,9 +753,6 @@ fn drain_into_state(
 fn spawn_input_pipeline(args: &Args, state: Arc<Mutex<SharedState>>) {
     let (mut keyboards, mut mice) = discover_devices();
 
-    // Don't bother opening/reading devices for a row that's hidden anyway —
-    // less permission surface, one fewer thread, and avoids any noise from
-    // a device class the user explicitly said they don't care about.
     if args.show == ShowMode::Mouse {
         keyboards.clear();
     }
@@ -640,19 +787,14 @@ fn spawn_input_pipeline(args: &Args, state: Arc<Mutex<SharedState>>) {
 
 // ---------- UI ----------
 
-// Flat streamer-overlay palette: bold solid fills, crisp edges, no
-// glow/blur — reads cleanly over any game footage and survives chroma-key
-// or downscale without turning to mush.
 mod palette {
     use eframe::egui::Color32;
     pub const BG: Color32 = Color32::from_rgb(18, 18, 21); // near-black panel
     pub const BORDER: Color32 = Color32::from_rgb(64, 132, 245); // accent edge
     pub const KEY_FILL: Color32 = Color32::from_rgb(64, 132, 245); // flat blue: letters/numbers
     pub const MOD_FILL: Color32 = Color32::from_rgb(173, 90, 245); // flat violet: modifiers
-    pub const KEY_FILL_DIM: Color32 = Color32::from_rgb(40, 42, 54);
     pub const MOUSE_FILL: Color32 = Color32::from_rgb(255, 122, 61); // flat orange: clicks
     pub const SCROLL_FILL: Color32 = Color32::from_rgb(64, 222, 168); // flat teal: scroll
-    pub const MOUSE_FILL_DIM: Color32 = Color32::from_rgb(52, 44, 40);
     pub const TEXT: Color32 = Color32::from_rgb(248, 248, 250);
     pub const LABEL: Color32 = Color32::from_rgb(120, 122, 134);
 }
@@ -666,7 +808,7 @@ struct KeyVizApp {
 }
 
 fn fade_alpha(age: Duration, fade: Duration, min: u8, max: u8) -> u8 {
-    if age >= fade {
+    if fade.is_zero() || age >= fade {
         min
     } else {
         let t = 1.0 - (age.as_secs_f32() / fade.as_secs_f32());
@@ -674,22 +816,15 @@ fn fade_alpha(age: Duration, fade: Duration, min: u8, max: u8) -> u8 {
     }
 }
 
-/// True if every token in a combo label (split on " + ") is one of the
-/// modifier names — used to pick the violet "modifier" fill vs the blue
-/// "key" fill.
 fn is_modifier_only_label(label: &str) -> bool {
     label
         .split(" + ")
         .all(|tok| matches!(tok, "Ctrl" | "Shift" | "Alt" | "Super"))
 }
 
-/// Quick ease-out curve for the entrance pop: starts slightly large/eager
-/// and a hair transparent, settles to normal size within ~120ms. Pure
-/// flat-design polish, no glow involved — just motion.
 fn entrance_scale(age: Duration) -> f32 {
     const POP_MS: f32 = 120.0;
     let t = (age.as_secs_f32() * 1000.0 / POP_MS).min(1.0);
-    // ease-out-back-ish: overshoot slightly then settle
     let eased = 1.0 - (1.0 - t).powi(3);
     0.85 + 0.15 * eased
 }
@@ -699,33 +834,24 @@ fn mouse_glyph(kind: MouseKind) -> &'static str {
         MouseKind::Left => "L",
         MouseKind::Right => "R",
         MouseKind::Middle => "M",
-        MouseKind::ScrollUp => "▲",
-        MouseKind::ScrollDown => "▼",
+        MouseKind::ScrollUp => "WU",
+        MouseKind::ScrollDown => "WD",
     }
 }
 
-/// Draws one flat tile (key or mouse glyph) with fade-out and entrance-pop
-/// animation applied. Shared between the keyboard row and the mouse row so
-/// both stay visually identical as styling evolves.
 fn draw_tile(
     ui: &mut egui::Ui,
     label: &str,
     base_color: egui::Color32,
-    dim_color: egui::Color32,
-    age: Duration,
+    pop_age: Duration,
+    fade_age: Duration,
     fade: Duration,
 ) {
-    let fill = if age >= fade {
-        dim_color
-    } else {
-        let a = fade_alpha(age, fade, 70, 255);
-        egui::Color32::from_rgba_unmultiplied(base_color.r(), base_color.g(), base_color.b(), a)
-    };
+    let a = fade_alpha(fade_age, fade, 0, 255);
+    let fill = egui::Color32::from_rgba_unmultiplied(base_color.r(), base_color.g(), base_color.b(), a);
+    let text_color = egui::Color32::from_rgba_unmultiplied(palette::TEXT.r(), palette::TEXT.g(), palette::TEXT.b(), a);
 
-    // Entrance pop: freshly-pressed tiles render very slightly
-    // larger/punchier, then settle to their resting size within ~120ms.
-    // Flat fills throughout, no glow.
-    let pop = entrance_scale(age);
+    let pop = entrance_scale(pop_age);
     let font_size = 15.0 * pop;
     let pad_x = 11.0 * pop;
     let pad_y = 7.0 * pop;
@@ -739,7 +865,7 @@ fn draw_tile(
                 egui::RichText::new(label)
                     .size(font_size)
                     .strong()
-                    .color(palette::TEXT),
+                    .color(text_color),
             );
         });
     ui.add_space(5.0);
@@ -751,38 +877,9 @@ impl eframe::App for KeyVizApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Repaint fast (~60fps) while any tile is still within its
-        // entrance-pop window or actively fading, otherwise fall back to a
-        // slower idle tick. The idle tick still needs to be fairly frequent:
-        // Hyprland's "Application Not Responding" check pings every 1.5s
-        // and flags the app after just ONE missed ping by default (i.e.
-        // effectively a 1.5s timeout, not 3s+). An idle interval anywhere
-        // close to that is risky — request_repaint_after only schedules
-        // egui's next paint, it doesn't guarantee winit drains the Wayland
-        // event queue (and answers the ping) any faster than that. Staying
-        // well under 1.5s (idling at ~20fps here) gives comfortable margin
-        // without meaningfully increasing CPU use over a slower interval.
-        {
-            let state = self.state.lock().unwrap();
-            let now = Instant::now();
-            let still_animating = state
-                .combos
-                .iter()
-                .any(|c| now.duration_since(c.pressed_at) < self.fade)
-                || state
-                    .mouse
-                    .iter()
-                    .any(|m| now.duration_since(m.at) < self.fade);
-            drop(state);
-
-            let interval = if still_animating { 16 } else { 50 };
-            ctx.request_repaint_after(Duration::from_millis(interval));
-        }
+        ctx.request_repaint();
 
         let panel_frame = if self.transparent_bg {
-            // Fully transparent: no fill, no border, no rounding — only the
-            // tiles themselves will be visible, floating directly over
-            // whatever's behind the window.
             egui::Frame::none().inner_margin(egui::Margin::symmetric(18.0, 14.0))
         } else {
             egui::Frame::none()
@@ -795,8 +892,22 @@ impl eframe::App for KeyVizApp {
         egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ctx, |ui| {
-                let state = self.state.lock().unwrap();
                 let now = Instant::now();
+                let fade = self.fade;
+
+                let mut state = self.state.lock().unwrap();
+                state.combos.retain(|c| {
+                    match c.released_at {
+                        None => true,
+                        Some(t) => now.duration_since(t) < fade,
+                    }
+                });
+                state.mouse.retain(|m| {
+                    match m.released_at {
+                        None => true,
+                        Some(t) => now.duration_since(t) < fade,
+                    }
+                });
 
                 ui.vertical(|ui| {
                     let show_keyboard = self.show != ShowMode::Mouse;
@@ -825,7 +936,11 @@ impl eframe::App for KeyVizApp {
                                 );
                             }
                             for c in state.combos.iter().rev().take(self.history).rev() {
-                                let age = now.duration_since(c.pressed_at);
+                                let pop_age = now.duration_since(c.pressed_at);
+                                let fade_age = match c.released_at {
+                                    None => Duration::ZERO,
+                                    Some(t) => now.duration_since(t),
+                                };
                                 let base = if is_modifier_only_label(&c.label) {
                                     palette::MOD_FILL
                                 } else {
@@ -835,9 +950,9 @@ impl eframe::App for KeyVizApp {
                                     ui,
                                     &c.label,
                                     base,
-                                    palette::KEY_FILL_DIM,
-                                    age,
-                                    self.fade,
+                                    pop_age,
+                                    fade_age,
+                                    fade,
                                 );
                             }
                         });
@@ -876,7 +991,11 @@ impl eframe::App for KeyVizApp {
                                 );
                             }
                             for m in state.mouse.iter().rev().take(5).rev() {
-                                let age = now.duration_since(m.at);
+                                let pop_age = now.duration_since(m.pressed_at);
+                                let fade_age = match m.released_at {
+                                    None => Duration::ZERO,
+                                    Some(t) => now.duration_since(t),
+                                };
                                 let is_scroll =
                                     matches!(m.kind, MouseKind::ScrollUp | MouseKind::ScrollDown);
                                 let base = if is_scroll {
@@ -888,9 +1007,9 @@ impl eframe::App for KeyVizApp {
                                     ui,
                                     mouse_glyph(m.kind),
                                     base,
-                                    palette::MOUSE_FILL_DIM,
-                                    age,
-                                    self.fade,
+                                    pop_age,
+                                    fade_age,
+                                    fade,
                                 );
                             }
                         });
@@ -942,4 +1061,207 @@ fn main() -> eframe::Result<()> {
             }))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_layout() {
+        // QWERTY to Colemak-DH
+        assert_eq!(apply_layout("E", "colemak_dh"), "F");
+        assert_eq!(apply_layout("R", "colemak_dh"), "P");
+        assert_eq!(apply_layout("A", "colemak_dh"), "A");
+
+        // QWERTY to Dvorak
+        assert_eq!(apply_layout("Q", "dvorak"), "'");
+        assert_eq!(apply_layout("W", "dvorak"), ",");
+        assert_eq!(apply_layout("S", "dvorak"), "O");
+        assert_eq!(apply_layout("-", "dvorak"), "[");
+    }
+
+    #[test]
+    fn test_combo_builder_basic() {
+        let mut builder = ComboBuilder::new("qwerty".to_string());
+        
+        // Single normal key press
+        let act = builder.on_key_down(Key::KEY_A);
+        assert!(matches!(act, Some(ComboAction::Push(ref s)) if s == "A"));
+        
+        // Modifier press
+        let act = builder.on_key_down(Key::KEY_LEFTCTRL);
+        assert!(matches!(act, Some(ComboAction::Push(ref s)) if s == "Ctrl"));
+
+        // Another key down while Ctrl is held
+        let act = builder.on_key_down(Key::KEY_B);
+        assert!(matches!(act, Some(ComboAction::Upgrade(ref s)) if s == "Ctrl + B"));
+
+        // Release keys
+        builder.on_key_up(Key::KEY_LEFTCTRL);
+        builder.on_key_up(Key::KEY_B);
+    }
+
+    #[test]
+    fn test_is_modifier_only_label() {
+        assert!(is_modifier_only_label("Ctrl"));
+        assert!(is_modifier_only_label("Ctrl + Shift"));
+        assert!(is_modifier_only_label("Ctrl + Shift + Alt + Super"));
+        assert!(!is_modifier_only_label("Ctrl + A"));
+        assert!(!is_modifier_only_label("A"));
+    }
+
+    #[test]
+    fn test_ignored_modifier_logic() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = Arc::new(Mutex::new(SharedState {
+            combos: Vec::new(),
+            mouse: Vec::new(),
+        }));
+
+        // Spawn the drain loop (this function spawns its own thread)
+        drain_into_state(
+            rx,
+            state.clone(),
+            5,
+            vec!["ctrl".to_string()],
+            "qwerty".to_string(),
+        );
+
+        // 1. Press Key::KEY_B (should be pushed normally)
+        tx.send(RawEvent::KeyDown(Key::KEY_B)).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.combos.len(), 1);
+            assert_eq!(s.combos[0].label, "B");
+        }
+
+        // 2. Press LeftCtrl (ignored modifier). It shouldn't overwrite "B".
+        tx.send(RawEvent::KeyDown(Key::KEY_LEFTCTRL)).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let s = state.lock().unwrap();
+            // It should still just be "B"
+            assert_eq!(s.combos.len(), 1);
+            assert_eq!(s.combos[0].label, "B");
+        }
+
+        // 3. Press Key::KEY_A while holding LeftCtrl.
+        // It should resolve as Push("Ctrl + A") instead of Upgrade.
+        tx.send(RawEvent::KeyDown(Key::KEY_A)).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.combos.len(), 2);
+            assert_eq!(s.combos[0].label, "B");
+            assert_eq!(s.combos[1].label, "Ctrl + A");
+        }
+    }
+
+    #[test]
+    fn test_held_key_does_not_expire() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = Arc::new(Mutex::new(SharedState {
+            combos: Vec::new(),
+            mouse: Vec::new(),
+        }));
+
+        drain_into_state(
+            rx,
+            state.clone(),
+            5,
+            vec![],
+            "qwerty".to_string(),
+        );
+
+        // 1. Press Key::KEY_B (held down)
+        tx.send(RawEvent::KeyDown(Key::KEY_B)).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.combos.len(), 1);
+            assert_eq!(s.combos[0].label, "B");
+            assert!(s.combos[0].released_at.is_none());
+        }
+
+        // 2. Wait longer than fade time
+        let now = Instant::now();
+        let fade = Duration::from_millis(5);
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let mut s = state.lock().unwrap();
+            s.combos.retain(|c| {
+                match c.released_at {
+                    None => true,
+                    Some(t) => now.duration_since(t) < fade,
+                }
+            });
+            assert_eq!(s.combos.len(), 1); // Still here because it is held!
+        }
+
+        // 3. Release Key::KEY_B
+        tx.send(RawEvent::KeyUp(Key::KEY_B)).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.combos.len(), 1);
+            assert!(s.combos[0].released_at.is_some());
+        }
+
+        // 4. Wait again, it should now expire because it's released
+        std::thread::sleep(Duration::from_millis(10));
+        let now = Instant::now();
+        {
+            let mut s = state.lock().unwrap();
+            s.combos.retain(|c| {
+                match c.released_at {
+                    None => true,
+                    Some(t) => now.duration_since(t) < fade,
+                }
+            });
+            assert_eq!(s.combos.len(), 0); // Expired!
+        }
+    }
+
+    #[test]
+    fn test_remapped_held_key_expires() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = Arc::new(Mutex::new(SharedState {
+            combos: Vec::new(),
+            mouse: Vec::new(),
+        }));
+
+        // Dvorak layout: QWERTY 'S' maps to Dvorak 'O'
+        drain_into_state(
+            rx,
+            state.clone(),
+            5,
+            vec![],
+            "dvorak".to_string(),
+        );
+
+        // 1. Press Key::KEY_S
+        tx.send(RawEvent::KeyDown(Key::KEY_S)).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.combos.len(), 1);
+            // Label is remapped to 'O'
+            assert_eq!(s.combos[0].label, "O");
+            // Associated key is the physical KEY_S
+            assert_eq!(s.combos[0].keys, vec![Key::KEY_S]);
+            assert!(s.combos[0].released_at.is_none());
+        }
+
+        // 2. Release Key::KEY_S
+        tx.send(RawEvent::KeyUp(Key::KEY_S)).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.combos.len(), 1);
+            // It should successfully recognize that KEY_S was released and set released_at
+            assert!(s.combos[0].released_at.is_some());
+        }
+    }
 }
